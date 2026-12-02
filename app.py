@@ -76,6 +76,21 @@ custom_css = """
     div[data-baseweb="select"] span { color: #F8FAFC !important; }
     [data-testid="stExpander"] { background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; }
     [data-testid="stExpander"] summary p { font-weight: 600; color: #38BDF8; }
+    /* ✨ 사이드바 그룹 네비게이션 */
+    .nav-section { font-size: 11px; font-weight: 600; letter-spacing: 1.8px; color: #64748B !important; margin: 22px 0 8px 2px; padding-bottom: 6px; border-bottom: 1px solid #1E293B; text-transform: uppercase; }
+    [data-testid="stSidebar"] button[kind="secondary"], [data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] {
+        background: transparent !important; border: 1px solid transparent !important; justify-content: flex-start !important;
+        text-align: left !important; padding: 8px 12px !important; border-radius: 4px !important; font-weight: 400 !important;
+    }
+    [data-testid="stSidebar"] button[kind="secondary"]:hover, [data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover {
+        background: #1E293B !important; border-color: #334155 !important;
+    }
+    [data-testid="stSidebar"] button[kind="primary"], [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {
+        background: #1E293B !important; border: 1px solid transparent !important;
+        border-left: 3px solid #38BDF8 !important; justify-content: flex-start !important; text-align: left !important;
+        padding: 8px 12px !important; border-radius: 4px !important; font-weight: 600 !important;
+    }
+    [data-testid="stSidebar"] button p { text-align: left !important; width: 100%; }
 </style>
 """
 st.markdown(custom_css, unsafe_allow_html=True)
@@ -380,15 +395,35 @@ def format_date_option(d):
 
 st.sidebar.title("Spatial Analytics")
 
-# ✨ 메인 메뉴 구성 (AI 통합)
-main_category = st.sidebar.radio("Modules", ["Traffic Summary", "Customer Persona", "Weather Impact", "Journey Paths", "Heatmap Analysis", "AI Operations", "Sensor Map"])
+# ✨ 카테고리별 그룹 네비게이션 (섹션 구분 + 아이콘)
+NAV_GROUPS = [
+    ("Analytics", [
+        "Traffic Summary", "Customer Persona", "Weather Impact", "Journey Paths", "Heatmap Analysis",
+    ]),
+    ("AI Operations", [
+        "Demand Forecast", "AI 맞춤 조건 시뮬레이터", "Layout Simulator", "LLM Assistant",
+    ]),
+    ("Sensors", [
+        "Sensor Map",
+    ]),
+]
 
-if main_category == "AI Operations":
-    st.sidebar.markdown("<hr style='margin: 10px 0; border-color: #334155;'>", unsafe_allow_html=True) 
-    sub_menu = st.sidebar.radio("AI Modules", ["Demand Forecast", "AI 맞춤 조건 시뮬레이터", "Layout Simulator", "LLM Assistant"])
-    menu = sub_menu 
-else:
-    menu = main_category
+if 'nav_menu' not in st.session_state:
+    st.session_state['nav_menu'] = "Traffic Summary"
+
+def _set_nav(name):
+    st.session_state['nav_menu'] = name
+
+for group_title, items in NAV_GROUPS:
+    st.sidebar.markdown(f"<div class='nav-section'>{group_title}</div>", unsafe_allow_html=True)
+    for name in items:
+        st.sidebar.button(
+            name, key=f"nav_{name}", use_container_width=True,
+            type="primary" if st.session_state['nav_menu'] == name else "secondary",
+            on_click=_set_nav, args=(name,),
+        )
+
+menu = st.session_state['nav_menu']
 
 if menu == "Traffic Summary":
     st.title("Traffic Summary")
@@ -1427,26 +1462,30 @@ elif menu == "Journey Paths":
                         st.caption(f"가장 많은 고객({int(top_paths.iloc[0]['count']):,}명, {top_paths.iloc[0]['pct']:.1f}%)이 따르는 경로입니다.")
 
                     st.markdown("<br>#### 💡 동선 기반 운영 인사이트", unsafe_allow_html=True)
-                    if len(top_paths) >= 2:
-                        top1_zones = set(top_paths.iloc[0]['path_tuple'])
-                        top2_zones = set(top_paths.iloc[1]['path_tuple'])
-                        shared = top1_zones & top2_zones
-                        shared_str = ", ".join([f"**{z}**" for z in shared]) if shared else "공통 구역 없음"
-
+                    if not top_paths.empty:
                         if not link_df.empty:
                             top_transition = link_df.iloc[0]
                             trans_insight = f"가장 강한 구간 전환은 **{top_transition['source']} → {top_transition['target']}** ({int(top_transition['value']):,}명)입니다."
                         else:
                             trans_insight = ""
 
+                        if len(top_paths) >= 2:
+                            top1_zones = set(top_paths.iloc[0]['path_tuple'])
+                            top2_zones = set(top_paths.iloc[1]['path_tuple'])
+                            shared = top1_zones & top2_zones
+                            shared_str = ", ".join([f"**{z}**" for z in shared]) if shared else "공통 구역 없음"
+                            shared_line = f"Top 2 경로와 공통 구역: {shared_str}. "
+                        else:
+                            shared_line = ""
+
                         insight_j = (
                             f"Top 1 경로 **{top_paths.iloc[0]['path_str']}** 가 전체의 **{top_paths.iloc[0]['pct']:.1f}%** 를 차지합니다. "
-                            f"Top 2 경로와 공통 구역: {shared_str}. "
+                            f"{shared_line}"
                             f"{trans_insight} "
                             f"공통 구역 매대를 동선 중심에 배치하고, Top 1 경로의 마지막 구역 인근에 연관 상품을 배치하면 크로스셀링 효과를 높일 수 있습니다."
                         )
 
-                        # ✨ [LLM 연동] 동선 분석 결과를 session_state에 저장
+                        # ✨ [LLM 연동] 동선 분석 결과를 session_state에 저장 (top_paths가 1개만 있어도 항상 저장)
                         st.session_state['journey_summary'] = {
                             'date': journey_date,
                             'top1_path': top_paths.iloc[0]['path_str'],
@@ -2202,7 +2241,13 @@ elif menu == "LLM Assistant":
                 except: pass
                 
                 system_context = (
-                    "당신은 리테일 매장의 공간 분석 및 운영 어드바이저입니다.\n"
+                    "당신은 리테일 매장의 공간 분석 및 운영 어드바이저입니다.\n\n"
+                    "## 답변 스타일 규칙 (반드시 지킬 것)\n"
+                    "1. 서론·인사말·불필요한 배경 설명 없이 바로 본론부터 답하세요.\n"
+                    "2. 장황한 문장을 나열하지 말고, 가능하면 마크다운 **표(table)**로 정리해서 보여주세요. "
+                    "(예: 구역별 수치 비교, 페르소나별 비율, 날씨별 변화 등은 전부 표로)\n"
+                    "3. 표로 담기 어려운 제안·전략만 표 아래에 짧은 불릿(-) 2~4개로 추가하세요. 긴 서술형 문단은 쓰지 마세요.\n"
+                    "4. 전체 답변은 꼭 필요한 경우가 아니면 표 1~2개 + 짧은 불릿 몇 개 정도의 분량을 넘기지 마세요.\n\n"
                     "다음은 현재 대시보드에서 분석 중인 실시간 데이터 맥락입니다:\n"
                 )
                 
@@ -2271,7 +2316,7 @@ elif menu == "LLM Assistant":
                     system_context += f"  * 조건: {ls['weather']}, {ls['day']}, 공휴일({ls['holiday']})\n"
                     system_context += f"  * 결과: {ls['swap_a']} {ls['diff_a']:+.1f}명, {ls['swap_b']} {ls['diff_b']:+.1f}명\n"
 
-                system_context += "\n위의 모든 분석 결과(수요예측, 페르소나, 날씨영향, 동선, 혼잡도, 레이아웃 시뮬레이션 중 존재하는 항목)를 종합적으로 반영하여, 잉여 인력 배치, 결품 방지를 위한 재고 보충, 미끼 상품 위치 조정 등 구체적이고 실무적인 전략을 조언해 주세요. 단, 사용자가 아직 실행하지 않은 분석(위 목록에 없는 항목)에 대해서는 추측하지 말고, 필요하다면 해당 탭을 먼저 실행해 달라고 안내해 주세요."
+                system_context += "\n위의 모든 분석 결과(수요예측, 페르소나, 날씨영향, 동선, 혼잡도, 레이아웃 시뮬레이션 중 존재하는 항목)를 종합적으로 반영해서, 위 답변 스타일 규칙(표 우선, 간결하게)에 맞춰 잉여 인력 배치·재고 보충·매대 배치 조정 등을 조언해 주세요. 사용자가 아직 실행하지 않은 분석(위 목록에 없는 항목)은 추측하지 말고, 필요하면 해당 탭을 먼저 실행해 달라고 한 줄로만 안내하세요."
                 
                 model = genai.GenerativeModel(model_name=ai_model_name, system_instruction=system_context)
                 if "chat_history" not in st.session_state: st.session_state.chat_history = []
