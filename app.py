@@ -1012,12 +1012,15 @@ elif menu == "Weather Impact":
         st.error("세션 데이터 또는 날씨 데이터(Day_Weather_Enhanced.csv)를 불러올 수 없습니다.")
     else:
         df_weather_enriched = attach_weather_to_sessions(df_all, df_weather)
+        # ✨ [정확도] real_user_id는 날짜마다 다시 매겨지므로 (날짜+ID)를 실제 방문자 키로 사용
+        df_weather_enriched['visitor_key'] = df_weather_enriched['date'].astype(str) + "_" + df_weather_enriched['real_user_id'].astype(str)
+        df_weather_enriched['is_weekend'] = pd.to_datetime(df_weather_enriched['date'], errors='coerce').dt.dayofweek >= 5
         available_weathers = sorted([w for w in df_weather_enriched['weather'].unique() if w != 'Unknown'])
 
         if not available_weathers:
             st.info("날짜와 매칭되는 날씨 데이터가 없습니다.")
         else:
-            col_w1, col_w2, col_w3 = st.columns([1, 1, 1.2])
+            col_w1, col_w2, col_w3 = st.columns(3)
             default_a = "Sunny" if "Sunny" in available_weathers else available_weathers[0]
             default_b = "Rainy" if "Rainy" in available_weathers else (available_weathers[1] if len(available_weathers) > 1 else available_weathers[0])
             with col_w1:
@@ -1025,45 +1028,95 @@ elif menu == "Weather Impact":
             with col_w2:
                 weather_b = st.selectbox("비교 날씨 B", available_weathers, index=available_weathers.index(default_b) if default_b in available_weathers else 0, key="weather_b")
             with col_w3:
-                st.info("💡 예: 맑음 vs 비 — 구역별 트래픽·체류·동시 방문 차이를 한눈에 비교합니다.")
+                day_type = st.selectbox("요일 유형 (보정)", ["전체", "평일만", "주말만"], key="weather_day_type",
+                                        help="날씨 외에 요일 효과가 섞이지 않도록 평일끼리 / 주말끼리만 비교할 수 있습니다.")
+
+            col_o1, col_o2 = st.columns(2)
+            with col_o1:
+                dwell_mode = st.selectbox("체류시간 기준", ["평균", "중앙값", "상위 10% (P90)"], key="weather_dwell_mode",
+                                          help="구역에서 30초 이상 머문 방문자의 구역별 체류시간을 어떤 값으로 요약할지 선택합니다.")
+            with col_o2:
+                min_vis = st.slider("최소 일평균 방문객 (소규모 구역 제외)", 0, 50, 5, key="weather_min_vis",
+                                    help="방문객이 매우 적은 구역은 몇 명 차이로도 증감률이 크게 나와 인사이트를 왜곡하므로 제외합니다.")
 
             if weather_a == weather_b:
                 st.warning("서로 다른 두 날씨를 선택해 주세요.")
             else:
-                df_a = df_weather_enriched[df_weather_enriched['weather'] == weather_a]
-                df_b = df_weather_enriched[df_weather_enriched['weather'] == weather_b]
+                if day_type == "평일만":
+                    df_base = df_weather_enriched[~df_weather_enriched['is_weekend']]
+                elif day_type == "주말만":
+                    df_base = df_weather_enriched[df_weather_enriched['is_weekend']]
+                else:
+                    df_base = df_weather_enriched
+
+                df_a = df_base[df_base['weather'] == weather_a]
+                df_b = df_base[df_base['weather'] == weather_b]
                 dates_a = df_a['date'].nunique()
                 dates_b = df_b['date'].nunique()
 
+                if dates_a == 0 or dates_b == 0:
+                    st.warning(f"선택한 조건({day_type})에 해당하는 데이터가 없는 날씨가 있습니다. (A: {dates_a}일, B: {dates_b}일) 요일 유형을 '전체'로 바꿔보세요.")
+                    st.stop()
+
+                low_sample = [f"{w} {n}일" for w, n in [(weather_a, dates_a), (weather_b, dates_b)] if n < 3]
+                if low_sample:
+                    st.warning(f"⚠️ 표본이 적습니다 ({', '.join(low_sample)}). 하루의 우연한 변동이 결과를 크게 좌우할 수 있으니 참고용으로 해석해 주세요.")
+
                 def weather_summary(df_w):
+                    days = max(df_w['date'].nunique(), 1)
+                    if df_w.empty:
+                        return {'visitors_total': 0, 'visitors_per_day': 0, 'dwell_hrs_per_day': 0, 'avg_stay_min': 0, 'avg_zones': 0, 'days': 0}
+                    visitors_total = df_w['visitor_key'].nunique()
+                    if 'stay_sec' in df_w.columns:
+                        dwell_total_hrs = df_w['stay_sec'].sum() / 3600
+                        avg_stay_min = df_w.groupby('visitor_key')['stay_sec'].sum().mean() / 60
+                    else:
+                        dwell_total_hrs, avg_stay_min = 0, 0
                     return {
-                        'visitors': df_w['real_user_id'].nunique(),
-                        'dwell_hrs': df_w['stay_sec'].sum() / 3600 if 'stay_sec' in df_w.columns else 0,
-                        'avg_zones': df_w.groupby('real_user_id')['zone'].nunique().mean() if not df_w.empty else 0,
+                        'visitors_total': visitors_total,
+                        'visitors_per_day': visitors_total / days,
+                        'dwell_hrs_per_day': dwell_total_hrs / days,
+                        'avg_stay_min': avg_stay_min,
+                        'avg_zones': df_w.groupby('visitor_key')['zone'].nunique().mean(),
                         'days': df_w['date'].nunique()
                     }
 
                 sum_a, sum_b = weather_summary(df_a), weather_summary(df_b)
 
-                st.markdown("#### 📊 날씨별 핵심 지표 비교")
+                def pct_vs(a, b):
+                    return f"{(b - a) / a * 100:+.1f}% vs {weather_a}" if a > 0 else None
+
+                st.markdown("#### 📊 날씨별 핵심 지표 비교 (하루 평균 기준)")
+                st.caption(f"날씨별로 데이터 일수가 다르므로({weather_a} {sum_a['days']}일 / {weather_b} {sum_b['days']}일) 총량이 아닌 **하루 평균**으로 비교합니다. 방문자는 (날짜+ID)로 구분해 여러 날에 걸쳐 중복 집계되지 않도록 했습니다.")
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric(f"{weather_a} 방문객", f"{sum_a['visitors']:,.0f}", f"{sum_a['days']}일 데이터")
-                m2.metric(f"{weather_b} 방문객", f"{sum_b['visitors']:,.0f}", f"{sum_b['days']}일 데이터")
-                m3.metric(f"{weather_a} 총 체류", f"{sum_a['dwell_hrs']:,.0f} hrs")
-                m4.metric(f"{weather_b} 총 체류", f"{sum_b['dwell_hrs']:,.0f} hrs")
+                m1.metric(f"{weather_a} 일평균 방문객", f"{sum_a['visitors_per_day']:,.0f}명", f"{sum_a['days']}일 데이터", delta_color="off")
+                m2.metric(f"{weather_b} 일평균 방문객", f"{sum_b['visitors_per_day']:,.0f}명", pct_vs(sum_a['visitors_per_day'], sum_b['visitors_per_day']))
+                m3.metric(f"{weather_a} 일평균 총 체류", f"{sum_a['dwell_hrs_per_day']:,.0f} hrs")
+                m4.metric(f"{weather_b} 일평균 총 체류", f"{sum_b['dwell_hrs_per_day']:,.0f} hrs", pct_vs(sum_a['dwell_hrs_per_day'], sum_b['dwell_hrs_per_day']))
+                n1, n2, n3, n4 = st.columns(4)
+                n1.metric(f"{weather_a} 1인당 체류", f"{sum_a['avg_stay_min']:.1f}분")
+                n2.metric(f"{weather_b} 1인당 체류", f"{sum_b['avg_stay_min']:.1f}분", pct_vs(sum_a['avg_stay_min'], sum_b['avg_stay_min']))
+                n3.metric(f"{weather_a} 1인당 방문 구역", f"{sum_a['avg_zones']:.1f}개")
+                n4.metric(f"{weather_b} 1인당 방문 구역", f"{sum_b['avg_zones']:.1f}개", pct_vs(sum_a['avg_zones'], sum_b['avg_zones']))
 
                 def zone_stats_by_weather(df_w):
+                    n_days = max(df_w['date'].nunique(), 1)
                     if 'stay_sec' in df_w.columns:
-                        uz = df_w.groupby(['zone', 'real_user_id'])['stay_sec'].sum().reset_index()
-                        visitors = uz.groupby('zone')['real_user_id'].nunique().reset_index(name='Visitors')
+                        uz = df_w.groupby(['zone', 'visitor_key'])['stay_sec'].sum().reset_index()
+                        visitors = uz.groupby('zone')['visitor_key'].nunique().reset_index(name='Visitors')
                         dwellers = uz[uz['stay_sec'] >= 30]
-                        dwell = dwellers.groupby('zone')['stay_sec'].apply(lambda x: x.quantile(0.9) / 60.0).reset_index(name='Avg_Dwell_Min')
+                        if dwell_mode == "중앙값":
+                            dwell = dwellers.groupby('zone')['stay_sec'].median().div(60.0).reset_index(name='Avg_Dwell_Min')
+                        elif dwell_mode == "상위 10% (P90)":
+                            dwell = dwellers.groupby('zone')['stay_sec'].quantile(0.9).div(60.0).reset_index(name='Avg_Dwell_Min')
+                        else:
+                            dwell = dwellers.groupby('zone')['stay_sec'].mean().div(60.0).reset_index(name='Avg_Dwell_Min')
                     else:
-                        uz = df_w.groupby(['zone', 'real_user_id']).size().reset_index(name='cnt')
-                        visitors = uz.groupby('zone')['real_user_id'].nunique().reset_index(name='Visitors')
-                        dwell = uz.groupby('zone')['cnt'].apply(lambda x: x.quantile(0.9) * 10 / 60.0).reset_index(name='Avg_Dwell_Min')
+                        uz = df_w.groupby(['zone', 'visitor_key']).size().reset_index(name='cnt')
+                        visitors = uz.groupby('zone')['visitor_key'].nunique().reset_index(name='Visitors')
+                        dwell = uz.groupby('zone')['cnt'].apply(lambda x: x.mean() * 10 / 60.0).reset_index(name='Avg_Dwell_Min')
                     stats = pd.merge(visitors, dwell, on='zone', how='left').fillna(0)
-                    stats['Visitors_Per_Day'] = stats['Visitors'] / max(df_w['date'].nunique(), 1)
+                    stats['Visitors_Per_Day'] = stats['Visitors'] / n_days
                     return stats
 
                 stats_a = zone_stats_by_weather(df_a)
@@ -1075,8 +1128,8 @@ elif menu == "Weather Impact":
                 zone_wide = pd.merge(
                     stats_a[['zone', 'Visitors_Per_Day', 'Avg_Dwell_Min']],
                     stats_b[['zone', 'Visitors_Per_Day', 'Avg_Dwell_Min']],
-                    on='zone', suffixes=('_A', '_B')
-                )
+                    on='zone', how='outer', suffixes=('_A', '_B')
+                ).fillna(0)
                 zone_wide['Traffic_Score'] = zone_wide['Visitors_Per_Day_A'] + zone_wide['Visitors_Per_Day_B']
                 top_zones = zone_wide.nlargest(TOP_N_ZONES, 'Traffic_Score')['zone'].tolist()
                 zone_order = top_zones[::-1]
@@ -1117,17 +1170,17 @@ elif menu == "Weather Impact":
                 )
 
                 st.markdown(f"<br>#### ⏱️ 구역별 체류 시간 비교 (Top {TOP_N_ZONES})", unsafe_allow_html=True)
-                st.caption(f"🔵 {weather_a}  ·  🔴 {weather_b} — 90% quantile 기준 (분)")
+                st.caption(f"🔵 {weather_a}  ·  🔴 {weather_b} — 구역에서 30초 이상 머문 방문자의 {dwell_mode} (분)")
                 st.altair_chart(
-                    weather_dumbbell_chart(plot_wide, 'Avg_Dwell_Min_A', 'Avg_Dwell_Min_B', '체류 시간 (분)'),
+                    weather_dumbbell_chart(plot_wide, 'Avg_Dwell_Min_A', 'Avg_Dwell_Min_B', f'체류 시간 · {dwell_mode} (분)'),
                     use_container_width=True
                 )
 
                 st.markdown("<br>#### 🔀 날씨별 동시 방문 변화 (Cross-Visitation Delta)", unsafe_allow_html=True)
 
                 def build_co_matrix(df_w):
-                    uv = df_w.drop_duplicates(subset=['real_user_id', 'zone'])
-                    mat = pd.crosstab(uv['real_user_id'], uv['zone'])
+                    uv = df_w.drop_duplicates(subset=['visitor_key', 'zone'])
+                    mat = pd.crosstab(uv['visitor_key'], uv['zone'])
                     co = mat.T.dot(mat)
                     for z in co.columns:
                         co.loc[z, z] = 0
@@ -1179,10 +1232,12 @@ elif menu == "Weather Impact":
                 merged_delta = pd.merge(
                     stats_a[['zone', 'Visitors_Per_Day']].rename(columns={'Visitors_Per_Day': 'Vis_A'}),
                     stats_b[['zone', 'Visitors_Per_Day']].rename(columns={'Visitors_Per_Day': 'Vis_B'}),
-                    on='zone', how='inner'
-                )
+                    on='zone', how='outer'
+                ).fillna(0)
                 merged_delta['Change_Pct'] = ((merged_delta['Vis_B'] - merged_delta['Vis_A']) / merged_delta['Vis_A'].replace(0, np.nan)) * 100
-                merged_delta = merged_delta.dropna(subset=['Change_Pct'])
+                # ✨ 소규모 구역(일평균 방문객이 기준 미만)은 증감률이 과장되므로 인사이트에서 제외
+                merged_delta_all = merged_delta.copy()
+                merged_delta = merged_delta[merged_delta['Vis_A'] >= max(min_vis, 0.0001)].dropna(subset=['Change_Pct'])
 
                 if not merged_delta.empty:
                     surge = merged_delta.nlargest(3, 'Change_Pct')
@@ -1190,41 +1245,60 @@ elif menu == "Weather Impact":
                     surge_zones = ", ".join([f"**{r['zone']}**(+{r['Change_Pct']:.0f}%)" for _, r in surge.iterrows()])
                     drop_zones = ", ".join([f"**{r['zone']}**({r['Change_Pct']:.0f}%)" for _, r in drop.iterrows()])
 
-                    # ✨ [LLM 연동] 날씨 영향 분석 결과를 session_state에 저장
+                    # ✨ [LLM 연동] 날씨 영향 분석 결과를 session_state에 저장 (일평균 기준)
                     st.session_state['weather_impact_summary'] = {
                         'weather_a': weather_a, 'weather_b': weather_b,
-                        'visitors_a': sum_a['visitors'], 'visitors_b': sum_b['visitors'],
+                        'visitors_a': sum_a['visitors_per_day'], 'visitors_b': sum_b['visitors_per_day'],
+                        'days_a': int(sum_a['days']), 'days_b': int(sum_b['days']),
+                        'day_type': day_type,
                         'surge_zones': surge[['zone', 'Change_Pct']].to_dict('records'),
                         'drop_zones': drop[['zone', 'Change_Pct']].to_dict('records'),
                     }
 
-                    if weather_b.lower() == 'rainy' or 'rain' in weather_b.lower():
+                    wb = weather_b.lower()
+                    if 'snow' in wb:
+                        weather_tip = f"{weather_b}에는 외출이 줄어드는 대신 목적 구매가 두드러집니다. {surge_zones} 구역 재고를 보강하고, {drop_zones} 구역은 인력을 줄이거나 다른 구역으로 재배치하세요."
+                    elif 'rain' in wb:
                         weather_tip = f"{weather_b}에는 실내·즉석식품 구역 수요가 변동합니다. {surge_zones} 구역 재고를 보강하고, {drop_zones} 구역 인력을 재배치하세요."
-                    elif weather_b.lower() == 'sunny':
+                    elif wb == 'sunny':
                         weather_tip = f"{weather_b}에는 신선·야외 연관 구역 방문이 늘 수 있습니다. {surge_zones} 구역 매대를 전진 배치하고, {drop_zones} 구역은 프로모션으로 트래픽을 보완하세요."
                     else:
                         weather_tip = f"{weather_b} vs {weather_a} 비교 시 {surge_zones} 구역이 상대적으로 강세, {drop_zones} 구역은 약세입니다. 날씨별 발주·인력 계획에 반영하세요."
 
                     st.markdown(f"""
                     <div style="background-color:#0F172A; padding:20px; border-radius:8px; border-left:4px solid #38BDF8; color:#F8FAFC;">
-                        <b>📋 {weather_a} → {weather_b} 전환 시 운영 브리핑</b><br><br>
+                        <b>📋 {weather_a} → {weather_b} 전환 시 운영 브리핑</b> <span style="color:#94A3B8; font-size:13px;">({day_type} · {weather_a} {sum_a['days']}일 / {weather_b} {sum_b['days']}일 기준)</span><br><br>
                         {weather_tip}
                     </div>
                     """, unsafe_allow_html=True)
+                else:
+                    st.info(f"최소 일평균 방문객({min_vis}명) 기준을 넘는 구역이 없습니다. 슬라이더 값을 낮춰보세요.")
+
+                # ✨ 수치를 직접 검증할 수 있도록 구역별 상세 표 제공
+                with st.expander("📋 구역별 상세 수치 보기 (일평균 방문객 · 증감률)"):
+                    detail = merged_delta_all.rename(columns={'zone': '구역', 'Vis_A': f'{weather_a} 일평균', 'Vis_B': f'{weather_b} 일평균', 'Change_Pct': '증감률(%)'})
+                    detail['기준 충족'] = detail[f'{weather_a} 일평균'] >= min_vis
+                    st.dataframe(detail.sort_values(f'{weather_a} 일평균', ascending=False).round(1), use_container_width=True, hide_index=True)
 
                 try:
                     trend_df = pd.read_csv("time_trend_light.csv")
-                    weather_map = {normalize_date_str(row['Date']): row['Weather'] for _, row in df_weather.iterrows()}
-                    trend_df['Label'] = trend_df['date'].apply(lambda x: weather_map.get(normalize_date_str(x), 'Unknown'))
-                    trend_filtered = trend_df[trend_df['Label'].isin([weather_a, weather_b])].copy()
+                    # ✨ 선택한 날씨·요일유형에 해당하는 날짜만 골라, 시간대별로 '일평균'을 계산
+                    label_map = {}
+                    for lab, dfx in [(weather_a, df_a), (weather_b, df_b)]:
+                        for d in dfx['date'].unique():
+                            label_map[normalize_date_str(d)] = lab
+                    trend_df['Label'] = trend_df['date'].apply(lambda x: label_map.get(normalize_date_str(x)))
+                    trend_filtered = trend_df.dropna(subset=['Label'])
                     if not trend_filtered.empty:
+                        trend_avg = trend_filtered.groupby(['Label', 'time_str'])['visitors'].mean().reset_index()
                         base_date = pd.to_datetime("2026-01-01")
-                        trend_filtered['Time'] = pd.to_datetime(base_date.strftime('%Y-%m-%d') + ' ' + trend_filtered['time_str'])
-                        trend_filtered['Trend'] = trend_filtered.groupby('Label')['visitors'].transform(
-                            lambda x: x.rolling(window=3, min_periods=1).mean()
+                        trend_avg['Time'] = pd.to_datetime(base_date.strftime('%Y-%m-%d') + ' ' + trend_avg['time_str'])
+                        trend_avg = trend_avg.sort_values(['Label', 'Time'])
+                        trend_avg['Trend'] = trend_avg.groupby('Label')['visitors'].transform(
+                            lambda x: x.rolling(window=3, min_periods=1, center=True).mean()
                         )
-                        st.markdown("<br>#### 📈 시간대별 트래픽 패턴 (날씨별)", unsafe_allow_html=True)
-                        trend_chart = alt.Chart(trend_filtered).mark_line(interpolate='monotone', strokeWidth=3).encode(
+                        st.markdown("<br>#### 📈 시간대별 트래픽 패턴 (날씨별 일평균)", unsafe_allow_html=True)
+                        trend_chart = alt.Chart(trend_avg).mark_line(interpolate='monotone', strokeWidth=3).encode(
                             x=alt.X('Time:T', title='Time', axis=alt.Axis(format='%H:%M', gridColor='#475569', domainColor='#334155')),
                             y=alt.Y('Trend:Q', title='평균 동시 방문객', axis=alt.Axis(gridColor='#334155', domainColor='#334155')),
                             color=alt.Color('Label:N', scale=alt.Scale(domain=[weather_a, weather_b], range=['#38BDF8', '#F43F5E']), legend=alt.Legend(title="날씨")),
@@ -2290,7 +2364,7 @@ elif menu == "LLM Assistant":
                     surge_str = ", ".join([f"{r['zone']}(+{r['Change_Pct']:.0f}%)" for r in ws['surge_zones']]) or "없음"
                     drop_str = ", ".join([f"{r['zone']}({r['Change_Pct']:.0f}%)" for r in ws['drop_zones']]) or "없음"
                     system_context += f"\n- [날씨 영향 분석: {ws['weather_a']} vs {ws['weather_b']}]\n"
-                    system_context += f"  * 방문객: {ws['weather_a']} {ws['visitors_a']:,}명 vs {ws['weather_b']} {ws['visitors_b']:,}명\n"
+                    system_context += f"  * 일평균 방문객: {ws['weather_a']} {ws['visitors_a']:,.0f}명({ws.get('days_a', '?')}일) vs {ws['weather_b']} {ws['visitors_b']:,.0f}명({ws.get('days_b', '?')}일), 요일유형: {ws.get('day_type', '전체')}\n"
                     system_context += f"  * {ws['weather_b']}일 때 급증 구역: {surge_str}\n"
                     system_context += f"  * {ws['weather_b']}일 때 감소 구역: {drop_str}\n"
 
