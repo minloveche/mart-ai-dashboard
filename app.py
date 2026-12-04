@@ -167,35 +167,6 @@ def ai_zone_display_name(zone_key):
         return '/'.join(mapped)
     return mapped
 
-GEMINI_EXCLUDE_KEYWORDS = ('tts', 'audio', 'image', 'live', 'embedding', 'aqa', 'imagen', 'robotics', 'computer-use', 'dialog', 'learnlm')
-
-def pick_gemini_text_model():
-    """텍스트 생성이 가능한 Gemini 모델만 골라서 반환 (TTS/이미지/오디오/임베딩 모델은 제외).
-    안정(stable) 버전을 우선하고, 목록 조회에 실패하면 기본값을 사용합니다."""
-    default_model = 'gemini-2.5-flash'
-    try:
-        candidates = []
-        for m in genai.list_models():
-            if 'generateContent' not in m.supported_generation_methods:
-                continue
-            name = m.name.replace('models/', '')
-            if any(k in name.lower() for k in GEMINI_EXCLUDE_KEYWORDS):
-                continue
-            candidates.append(name)
-    except Exception:
-        return default_model
-    for preferred in ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash', 'gemini-1.5-flash']:
-        if preferred in candidates:
-            return preferred
-    for kw in ('flash', 'pro'):
-        stable = [c for c in candidates if kw in c.lower() and 'preview' not in c.lower() and 'exp' not in c.lower()]
-        if stable:
-            return stable[0]
-        loose = [c for c in candidates if kw in c.lower()]
-        if loose:
-            return loose[0]
-    return candidates[0] if candidates else default_model
-
 @st.cache_data
 def load_all_sessions():
     files = glob.glob("Zone_Visit_Sessions*.*") + glob.glob("sessions_compressed.*")
@@ -2302,7 +2273,11 @@ elif menu == "Layout Simulator":
                                     st.error("🔑 스트림릿 설정(Secrets)에 'GEMINI_API_KEY'가 등록되지 않았습니다!")
                                 else:
                                     genai.configure(api_key=st.secrets["GEMINI_API_KEY"])
-                                    valid_model_name = pick_gemini_text_model()
+                                    valid_model_name = None
+                                    for m in genai.list_models():
+                                        if 'generateContent' in m.supported_generation_methods:
+                                            valid_model_name = m.name
+                                            if 'flash' in m.name.lower() or 'pro' in m.name.lower(): break
                                                 
                                     if valid_model_name:
                                         model = genai.GenerativeModel(valid_model_name)
@@ -2330,7 +2305,14 @@ elif menu == "LLM Assistant":
                 else:
                     raise ValueError("Secrets 설정에 GEMINI_API_KEY가 없습니다.")
                 
-                ai_model_name = pick_gemini_text_model()
+                ai_model_name = 'gemini-pro'
+                try:
+                    for m in genai.list_models():
+                        if 'generateContent' in m.supported_generation_methods:
+                            if 'flash' in m.name.lower():
+                                ai_model_name = m.name
+                                break
+                except: pass
                 
                 system_context = (
                     "당신은 리테일 매장의 공간 분석 및 운영 어드바이저입니다.\n\n"
